@@ -1,0 +1,31 @@
+# Archivos compilados
+*.elf
+*.gba
+*.sav
+*.o
+*.d
+*.map
+
+# Directorio de compilación
+build/
+!build/.gitkeep
+
+# Assets generados
+*.s
+*.h
+assets/*.s
+assets/*.h
+
+# Archivos de depuración
+*.log
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
+
+# Archivos de IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
