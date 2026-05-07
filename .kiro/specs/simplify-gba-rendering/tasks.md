@@ -1,0 +1,121 @@
+# Implementation Plan
+
+- [ ] 1. Write bug condition exploration test
+  - **Property 1: Bug Condition** - Background tilemap missing and sprite indirection
+  - **CRITICAL**: This test MUST FAIL on unfixed code - failure confirms the bug exists
+  - **DO NOT attempt to fix the test or the code when it fails**
+  - **NOTE**: This test encodes the expected behavior - it will validate the fix when it passes after implementation
+  - **GOAL**: Surface counterexamples that demonstrate the bug exists
+  - **Scoped PBT Approach**: For this deterministic bug, scope the property to the concrete failing cases:
+    - Attempt `make clean && make` — expect build failure due to `-m!` suppressing `fondoMap`/`fondoMapLen` generation
+    - If build succeeds, inspect generated `build/assets/fondo.h` for presence of `fondoMap` and `fondoMapLen` symbols
+    - Verify that `fondoMapLen` either doesn't exist or does not equal 2048 (32×32×2 bytes)
+  - Bug condition from design: `isBugCondition(X) = X.width=256 AND X.height=256 AND backgroundUsesRowByRowCopy() OR gritFlagsSuppressMapGeneration() OR spriteSystemUsesIndirectHelpers()`
+  - Expected behavior: `fondoMapLen = 2048`, single memcpy copies full tilemap, sprites use direct OAM writes
+  - Run test on UNFIXED code - expect FAILURE (linker error or missing map data confirms the bug exists)
+  - Document counterexamples found (e.g., "fondoMap undefined due to -m! flag", "row-by-row copy produces misaligned tiles")
+  - Mark task complete when test is written, run, and failure is documented
+  - _Requirements: 1.1, 1.2, 1.3, 1.4_
+
+- [ ] 2. Write preservation property tests (BEFORE implementing fix)
+  - **Property 2: Preservation** - Video mode, centering, timing, and palette behavior unchanged
+  - **IMPORTANT**: Follow observation-first methodology
+  - Observe on UNFIXED code (non-bug-condition behavior):
+    - `video_init()` sets Mode 0 | BG0_ENABLE | OBJ_ENABLE | OBJ_1D_MAP — unchanged
+    - Sprite centering formula: x = (240-64)/2 = 88, y = ((160-64)/2)+20 = 68 — unchanged
+    - Phase cycling every 2 seconds via timer_system — unchanged
+    - OBJ palette updated on each phase change with palette[0] = 0x0000 — unchanged
+    - BG0CNT = priority 3 | charblock 1 | screenblock 16 | 256-color | BG_SIZE_0 — unchanged
+    - `sprite_hide()` sets ATTR0_DISABLED on OAM entry 0 — unchanged
+  - Write preservation checks: verify `src/video_system.c`, `src/timer_system.c`, `src/phase_manager.c`, and `src/main.c` are NOT modified by any subsequent tasks
+  - Verify that sprite position constants (88, 68) are preserved in the simplified code
+  - Verify that BG0CNT register value remains identical after simplification
+  - Verify tests pass on UNFIXED code (these files and behaviors exist and are correct now)
+  - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5_
+
+- [ ] 3. Fix for GBA rendering simplification
+
+  - [ ] 3.1 Fix Makefile grit flags for background
+    - Remove `-m!` flag from `convert-backgrounds` target
+    - Remove `-mRtf` flag (incorrect for 256x256 tiled background)
+    - Use correct flags: `-ftc -gB8 -mR8 -o$(BUILD)/assets/fondo`
+    - This enables grit to generate `fondoMap` and `fondoMapLen` with the 32x32 tilemap
+    - _Bug_Condition: gritFlagsSuppressMapGeneration() returns true due to `-m!`_
+    - _Expected_Behavior: grit generates fondoMap (2048 bytes) and fondoMapLen symbols_
+    - _Preservation: Sprite grit flags unchanged, palette generation unchanged_
+    - _Requirements: 1.2, 2.2_
+
+  - [ ] 3.2 Simplify background_system.c
+    - Remove the `memset(map_dest, 0, 2048)` call
+    - Remove the `for (row = 0; row < 20; row++)` row-by-row copy loop
+    - Remove the `u16* map_dest` and `const u16* map_src` local variables
+    - Replace with single `memcpy((void*)0x06008000, fondoMap, fondoMapLen)` to copy full 32x32 tilemap
+    - Keep palette loading: `memcpy(BG_PALETTE, fondoPal, fondoPalLen)`
+    - Keep tile loading: `memcpy((void*)0x06004000, fondoTiles, fondoTilesLen)`
+    - Keep BG0CNT configuration unchanged: `BG_PRIORITY(3) | BG_TILE_BASE(1) | BG_MAP_BASE(16) | BG_256_COLOR | BG_SIZE_0`
+    - Keep scroll register initialization: `REG_BG0HOFS = 0; REG_BG0VOFS = 0`
+    - _Bug_Condition: backgroundUsesRowByRowCopy() with 30-tile stride into 32-wide screenblock_
+    - _Expected_Behavior: single memcpy of 2048 bytes copies entire 32x32 tilemap correctly_
+    - _Preservation: BG0CNT register value, palette loading, tile loading all unchanged_
+    - _Requirements: 1.1, 2.1, 3.5_
+
+  - [ ] 3.3 Simplify sprite_system.h
+    - Remove `SpriteInfo` typedef struct
+    - Remove `calculate_center_x()` function declaration
+    - Remove `calculate_center_y()` function declaration
+    - Remove `#define VRAM_SPRITE_BASE 0x06010000`
+    - Remove `#define PALETTE_RAM_OBJ 0x05000200`
+    - Keep `FaseEvolutiva` enum (unchanged)
+    - Keep `sprites_load_all()` declaration
+    - Keep `sprite_show_centered(FaseEvolutiva fase)` declaration
+    - Keep `sprite_hide()` declaration
+    - _Bug_Condition: spriteSystemUsesIndirectHelpers() — exports unnecessary struct and functions_
+    - _Expected_Behavior: header exposes only enum and 3 function declarations_
+    - _Preservation: FaseEvolutiva enum values unchanged (0-4), public API signatures unchanged_
+    - _Requirements: 1.4, 2.4_
+
+  - [ ] 3.4 Simplify sprite_system.c
+    - Remove `SpriteInfo` struct and `sprite_table[5]` array
+    - Remove `get_oam_shape()` helper function
+    - Remove `get_oam_size()` helper function
+    - Remove `get_tile_index()` helper function (switch statement)
+    - Remove `calculate_center_x()` and `calculate_center_y()` functions
+    - Simplify `sprites_load_all()`: use direct memcpy calls with explicit tile data pointers (huevoTiles, bebeTiles, etc.) and explicit sizes (huevoTilesLen, etc.), loading sequentially at tile offset 1 with 64-tile stride
+    - Simplify `sprite_show_centered(FaseEvolutiva fase)`: write OAM attributes directly with hardcoded constants:
+      - x = 88, y = 68 (centering for 64x64 on 240x160 with +20 vertical offset)
+      - ATTR0: y | ATTR0_COLOR_256 | ATTR0_SQUARE
+      - ATTR1: x | ATTR1_SIZE_64
+      - ATTR2: tile_index = (1 + fase * 64) * 2 | ATTR2_PRIORITY(0)
+      - Palette array lookup for memcpy, palette[0] = 0x0000
+    - Keep `sprite_hide()` unchanged: `MEM_OAM[0].attr0 = ATTR0_DISABLED`
+    - Keep all sprite data includes unchanged
+    - _Bug_Condition: spriteSystemUsesIndirectHelpers() — struct table and helper functions add unnecessary indirection_
+    - _Expected_Behavior: direct OAM writes with (1 + fase*64) * 2 tile index, hardcoded 64x64 8bpp_
+    - _Preservation: sprite position (88, 68), palette[0]=0x0000, ATTR0_DISABLED for hide, sequential VRAM loading_
+    - _Requirements: 1.3, 1.4, 2.3, 2.4, 3.2, 3.4_
+
+  - [ ] 3.5 Verify bug condition exploration test now passes
+    - **Property 1: Expected Behavior** - Build succeeds and tilemap is generated
+    - **IMPORTANT**: Re-run the SAME test from task 1 - do NOT write a new test
+    - Run `make clean && make` — expect successful build with no linker errors
+    - Verify `build/assets/fondo.h` contains `fondoMap` and `fondoMapLen` symbols
+    - Verify the ROM compiles and links correctly
+    - **EXPECTED OUTCOME**: Test PASSES (confirms bug is fixed)
+    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+
+  - [ ] 3.6 Verify preservation tests still pass
+    - **Property 2: Preservation** - Unchanged files and behaviors confirmed
+    - **IMPORTANT**: Re-run the SAME tests from task 2 - do NOT write new tests
+    - Verify `src/video_system.c`, `src/timer_system.c`, `src/phase_manager.c`, `src/main.c` were NOT modified
+    - Verify BG0CNT register value is identical in the new code
+    - Verify sprite centering constants are 88, 68
+    - Verify palette[0] = 0x0000 is still set
+    - Verify `sprite_hide()` still uses ATTR0_DISABLED
+    - **EXPECTED OUTCOME**: Tests PASS (confirms no regressions)
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5_
+
+- [ ] 4. Checkpoint - Ensure all tests pass
+  - Run `make clean && make` to verify full build succeeds
+  - Verify no compiler warnings or linker errors
+  - Confirm ROM file is generated at `build/tamagotchi.gba`
+  - Ensure all tests pass, ask the user if questions arise.
